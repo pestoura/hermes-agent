@@ -233,3 +233,49 @@ def test_sync_nous_borrowed_entry_after_root_refresh_stays_memory_only(
     assert synced.agent_key == "new-agent-key"
     assert not profile_auth.exists()
     assert global_auth.read_bytes() == global_after_refresh
+
+
+def test_borrowed_nous_entry_refresh_persist_stays_profile_read_only(
+    tmp_path, monkeypatch
+):
+    """Refresh-time pool persistence must not materialize a borrowed root entry."""
+    hermes_root = tmp_path / ".hermes"
+    profile_home = hermes_root / "profiles" / "fg-eval-refresh-persist"
+    profile_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+
+    global_auth = hermes_root / "auth.json"
+    global_payload = {
+        "version": 1,
+        "providers": {
+            "nous": {
+                "access_token": "old-access",
+                "refresh_token": "old-refresh",
+                "agent_key": "old-agent-key",
+                "inference_base_url": "https://inference.example.test/v1",
+            }
+        },
+    }
+    global_auth.write_text(json.dumps(global_payload, sort_keys=True))
+    global_before = global_auth.read_bytes()
+    profile_auth = profile_home / "auth.json"
+
+    from dataclasses import replace
+    from agent.credential_pool import load_pool
+
+    pool = load_pool("nous")
+    entry = pool.entries()[0]
+    refreshed = replace(
+        entry,
+        access_token="new-access",
+        refresh_token="new-refresh",
+        agent_key="new-agent-key",
+    )
+    pool._replace_entry(entry, refreshed)
+    pool._persist()
+
+    assert not profile_auth.exists(), (
+        "refresh-time persistence must not copy a root-borrowed credential "
+        "into the active Profile"
+    )
+    assert global_auth.read_bytes() == global_before
