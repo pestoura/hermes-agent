@@ -1104,7 +1104,26 @@ class CredentialPool:
         try:
             with _auth_store_lock():
                 auth_store = _load_auth_store()
-                state = _load_provider_state(auth_store, "nous")
+                state, state_source_path = _load_provider_state_with_source(
+                    auth_store, "nous"
+                )
+                local_pool = auth_store.get("credential_pool")
+                local_entries = (
+                    local_pool.get("nous") if isinstance(local_pool, dict) else None
+                )
+                entry_is_locally_owned = bool(
+                    isinstance(local_entries, list)
+                    and any(
+                        isinstance(payload, dict)
+                        and payload.get("id") == entry.id
+                        for payload in local_entries
+                    )
+                )
+                active_auth_path = auth_mod._auth_file_path()
+                state_is_borrowed = bool(
+                    state_source_path is not None
+                    and not _same_path(state_source_path, active_auth_path)
+                )
             if not state:
                 return entry
             store_refresh = state.get("refresh_token", "")
@@ -1155,7 +1174,11 @@ class CredentialPool:
                         extra_updates[extra_key] = val
                 updated = replace(entry, extra=extra_updates, **field_updates)
                 self._replace_entry(entry, updated)
-                self._persist()
+                # A root-backed Profile entry is borrowed runtime state. Keep
+                # post-refresh token adoption in memory unless this Profile
+                # already owns the row or owns the provider singleton itself.
+                if entry_is_locally_owned or not state_is_borrowed:
+                    self._persist()
                 return updated
         except Exception as exc:
             logger.debug("Failed to sync Nous entry from auth.json: %s", exc)
@@ -3131,12 +3154,53 @@ def _seed_custom_pool(pool_key: str, entries: List[PooledCredential]) -> Tuple[b
 
 def load_pool(provider: str) -> CredentialPool:
     provider = (provider or "").strip().lower()
+
+    # Capture what this Profile actually owns before applying the global-root
+    # fallback. ``read_credential_pool()`` deliberately merges/falls back to
+    # root, but that view is read-only: merely loading it must never create a
+    # profile-local auth.json or copy root-owned credential rows into one.
+    active_auth_store = _load_auth_store()
+    active_pool = active_auth_store.get("credential_pool")
+    local_raw_entries = (
+        list(active_pool.get(provider))
+        if isinstance(active_pool, dict)
+        and isinstance(active_pool.get(provider), list)
+        else []
+    )
+    local_disk_ids = {
+        entry.get("id")
+        for entry in local_raw_entries
+        if isinstance(entry, dict) and entry.get("id")
+    }
+
     raw_entries = read_credential_pool(provider)
     disk_ids = {
         entry.get("id")
         for entry in raw_entries
         if isinstance(entry, dict) and entry.get("id")
     }
+    # IDs visible only through the global credential-pool fallback are
+    # runtime-borrowed rows. They may be hydrated and used in memory but must
+    # not cross the Profile's disk boundary during load-time normalization.
+    borrowed_raw_ids = disk_ids - local_disk_ids
+
+    # OAuth singleton state can also be borrowed directly from root even when
+    # there is no global credential_pool row yet. Track that provenance so a
+    # seed from providers.<id> stays memory-only in the Profile. Local provider
+    # state remains fully writable, preserving normal auth/login behaviour.
+    borrowed_singleton_sources: Set[str] = set()
+    if provider in {"nous", "openai-codex", "xai-oauth"}:
+        state, source_path = _load_provider_state_with_source(
+            active_auth_store, provider
+        )
+        active_auth_path = auth_mod._auth_file_path()
+        if (
+            state is not None
+            and source_path is not None
+            and not _same_path(source_path, active_auth_path)
+        ):
+            borrowed_singleton_sources.add("device_code")
+
     raw_needs_sanitization = any(
         isinstance(payload, dict)
         and sanitize_borrowed_credential_payload(payload, provider) != payload
@@ -3156,7 +3220,6 @@ def load_pool(provider: str) -> CredentialPool:
         # A profile may be reading this provider from the global-root fallback.
         # Keep that fallback read-only: only the store that owns these rows may
         # rewrite them. Loading the default/root profile will heal global rows.
-        active_pool = _load_auth_store().get("credential_pool")
         active_entries = active_pool.get(provider) if isinstance(active_pool, dict) else None
         raw_needs_auth_normalization = bool(active_entries)
 
@@ -3186,10 +3249,64 @@ def load_pool(provider: str) -> CredentialPool:
         changed |= _normalize_pool_priorities(provider, entries)
 
     if changed:
-        new_ids = {entry.id for entry in entries}
-        write_credential_pool(
-            provider,
-            [entry.to_dict() for entry in sorted(entries, key=lambda item: item.priority)],
-            removed_ids=disk_ids - new_ids,
+        local_by_id = {
+            entry.get("id"): entry
+            for entry in local_raw_entries
+            if isinstance(entry, dict) and entry.get("id")
+        }
+        persisted_entries: List[Dict[str, Any]] = []
+        for entry in sorted(entries, key=lambda item: item.priority):
+            if entry.id in borrowed_raw_ids:
+                continue
+            if entry.source in borrowed_singleton_sources:
+                # If the Profile already owned a row with this id, keep its
+                # original bytes/values rather than replacing them with the
+                # root singleton that was borrowed for this runtime load.
+                local_entry = local_by_id.get(entry.id)
+                if local_entry is not None:
+                    persisted_entries.append(dict(local_entry))
+                continue
+
+            candidate_payload = entry.to_dict()
+            local_entry = local_by_id.get(entry.id)
+            if local_entry is not None:
+                # Avoid rewriting an unchanged local row merely because
+                # PooledCredential.to_dict() emits default status/counter
+                # fields that were absent from the original JSON. Compare the
+                # canonical in-memory form; preserve the original representation
+                # when its semantics did not change.
+                local_canonical = PooledCredential.from_dict(
+                    provider, dict(local_entry)
+                ).to_dict()
+                local_is_disk_safe = (
+                    sanitize_borrowed_credential_payload(local_entry, provider)
+                    == local_entry
+                )
+                if candidate_payload == local_canonical and local_is_disk_safe:
+                    persisted_entries.append(dict(local_entry))
+                    continue
+            persisted_entries.append(candidate_payload)
+
+        persisted_entries.sort(
+            key=lambda payload: (payload.get("priority", 0), str(payload.get("id", "")))
         )
+        local_comparable = sorted(
+            [dict(entry) for entry in local_raw_entries if isinstance(entry, dict)],
+            key=lambda payload: (payload.get("priority", 0), str(payload.get("id", "")))
+        )
+        persisted_ids = {
+            entry.get("id")
+            for entry in persisted_entries
+            if isinstance(entry, dict) and entry.get("id")
+        }
+
+        # Skip the write entirely when every apparent change came from a
+        # read-only fallback. This is what prevents an empty Profile from
+        # materializing auth.json simply because load_pool() was called.
+        if persisted_entries != local_comparable:
+            write_credential_pool(
+                provider,
+                persisted_entries,
+                removed_ids=local_disk_ids - persisted_ids,
+            )
     return CredentialPool(provider, entries)
