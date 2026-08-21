@@ -3282,7 +3282,19 @@ def load_pool(provider: str) -> CredentialPool:
                     sanitize_borrowed_credential_payload(local_entry, provider)
                     == local_entry
                 )
-                if candidate_payload == local_canonical and local_is_disk_safe:
+                local_auth_type_is_normalized = (
+                    _normalize_pool_auth_type(
+                        provider,
+                        local_entry.get("access_token"),
+                        local_entry.get("auth_type", AUTH_TYPE_API_KEY),
+                    )
+                    == local_entry.get("auth_type", AUTH_TYPE_API_KEY)
+                )
+                if (
+                    candidate_payload == local_canonical
+                    and local_is_disk_safe
+                    and local_auth_type_is_normalized
+                ):
                     persisted_entries.append(dict(local_entry))
                     continue
             persisted_entries.append(candidate_payload)
