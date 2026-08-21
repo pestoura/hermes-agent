@@ -648,9 +648,16 @@ def _write_through_provider_state_to_global_root(
 
 
 class CredentialPool:
-    def __init__(self, provider: str, entries: List[PooledCredential]):
+    def __init__(
+        self,
+        provider: str,
+        entries: List[PooledCredential],
+        *,
+        borrowed_entry_ids: Optional[Set[str]] = None,
+    ):
         self.provider = provider
         self._entries = sorted(entries, key=lambda entry: entry.priority)
+        self._borrowed_entry_ids = frozenset(borrowed_entry_ids or set())
         self._current_id: Optional[str] = None
         self._strategy = get_pool_strategy(provider)
         # RLock: the mutation primitives below (_replace_entry/_persist)
@@ -777,11 +784,25 @@ class CredentialPool:
     def _persist(self, *, removed_ids: Optional[List[str]] = None) -> None:
         # Self-locking (RLock): snapshotting self._entries must not race a
         # concurrent rotation when called from the deferred refresh path.
+        # Entries borrowed through a Profile's global-root fallback are
+        # runtime-only state and must never be materialized in Profile auth.
         with self._lock:
+            persisted_entries = [
+                entry.to_dict()
+                for entry in self._entries
+                if entry.id not in self._borrowed_entry_ids
+            ]
+            persisted_removed_ids = [
+                entry_id
+                for entry_id in (removed_ids or [])
+                if entry_id not in self._borrowed_entry_ids
+            ]
+            if not persisted_entries and not persisted_removed_ids:
+                return
             write_credential_pool(
                 self.provider,
-                [entry.to_dict() for entry in self._entries],
-                removed_ids=removed_ids,
+                persisted_entries,
+                removed_ids=persisted_removed_ids or None,
             )
 
     def _is_terminal_auth_failure(
@@ -3321,4 +3342,15 @@ def load_pool(provider: str) -> CredentialPool:
                 persisted_entries,
                 removed_ids=local_disk_ids - persisted_ids,
             )
-    return CredentialPool(provider, entries)
+    borrowed_entry_ids = set(borrowed_raw_ids)
+    borrowed_entry_ids.update(
+        entry.id
+        for entry in entries
+        if entry.source in borrowed_singleton_sources
+        and entry.id not in local_disk_ids
+    )
+    return CredentialPool(
+        provider,
+        entries,
+        borrowed_entry_ids=borrowed_entry_ids,
+    )
