@@ -50,6 +50,34 @@ def _normalize_toolsets(toolsets: object = None) -> list[str] | None:
     return [item for item in normalized if item] or None
 
 
+def _oneshot_request_overrides(base: object = None) -> dict[str, object]:
+    """Return explicit request overrides for one-shot inference.
+
+    Normal one-shot behavior is unchanged unless HERMES_ONESHOT_TEMPERATURE
+    is set.  The override is intentionally request-scoped so evaluation and
+    other scripted callers can opt into deterministic sampling without
+    mutating persistent provider or profile configuration.
+    """
+    import math
+
+    overrides = dict(base) if isinstance(base, dict) else {}
+    raw = os.getenv("HERMES_ONESHOT_TEMPERATURE", "").strip()
+    if not raw:
+        return overrides
+    try:
+        temperature = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            "HERMES_ONESHOT_TEMPERATURE must be a finite number between 0 and 2"
+        ) from exc
+    if not math.isfinite(temperature) or not 0.0 <= temperature <= 2.0:
+        raise ValueError(
+            "HERMES_ONESHOT_TEMPERATURE must be a finite number between 0 and 2"
+        )
+    overrides["temperature"] = temperature
+    return overrides
+
+
 def _normalize_skills(skills: object = None) -> list[str]:
     """Normalize repeated/comma-separated skill flags and preserve order."""
     normalized = _normalize_toolsets(skills) or []
@@ -485,6 +513,7 @@ def _run_agent(
             platform="cli",
             session_db=session_db,
             credential_pool=runtime.get("credential_pool"),
+            request_overrides=_oneshot_request_overrides(runtime.get("request_overrides")),
             fallback_model=_fb or None,
             ephemeral_system_prompt=skills_prompt,
             # Interactive callbacks are intentionally NOT wired beyond this
