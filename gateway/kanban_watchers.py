@@ -47,7 +47,12 @@ def _resolve_auto_decompose_settings(
     except Exception:
         return False, 3
     kcfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
-    enabled = bool(kcfg.get("auto_decompose", True))
+    try:
+        from hermes_cli import kanban_db as _kb_settings
+        effective = _kb_settings.resolve_board_orchestration_settings(config=cfg)
+        enabled = bool(effective.get("auto_decompose", False))
+    except Exception:
+        enabled = bool(kcfg.get("auto_decompose", True))
     try:
         per_tick = int(kcfg.get("auto_decompose_per_tick", 3) or 3)
     except (TypeError, ValueError):
@@ -1471,6 +1476,16 @@ class GatewayKanbanWatchersMixin:
                 # re-ran the migration on a second connection, racing
                 # the first. See the matching comment in
                 # `_kanban_notifier_watcher` and issue #21378.
+                try:
+                    live_cfg = _load_config()
+                    effective_orchestration = _kb.resolve_board_orchestration_settings(
+                        slug, config=live_cfg
+                    )
+                    board_default_assignee = (
+                        effective_orchestration.get("default_assignee") or ""
+                    ).strip() or None
+                except Exception:
+                    board_default_assignee = default_assignee
                 return _kb.dispatch_once(
                     conn,
                     board=slug,
@@ -1478,7 +1493,7 @@ class GatewayKanbanWatchersMixin:
                     max_in_progress=max_in_progress,
                     failure_limit=failure_limit,
                     stale_timeout_seconds=stale_timeout_seconds,
-                    default_assignee=default_assignee,
+                    default_assignee=board_default_assignee,
                     max_in_progress_per_profile=max_in_progress_per_profile,
                     reconcile_orphans=reconcile_orphans,
                 )
@@ -1626,6 +1641,9 @@ class GatewayKanbanWatchersMixin:
                 prev_env = os.environ.get("HERMES_KANBAN_BOARD")
                 try:
                     os.environ["HERMES_KANBAN_BOARD"] = slug
+                    board_enabled, _ = _resolve_auto_decompose_settings(_load_config)
+                    if not board_enabled:
+                        continue
                     try:
                         triage_ids = _decomp.list_triage_ids()
                     except Exception as exc:
@@ -1703,8 +1721,10 @@ class GatewayKanbanWatchersMixin:
                     # flipping kanban.auto_decompose=false to STOP runaway fan-out
                     # takes effect on the next tick, not on gateway restart (#49638).
                     _ad_enabled, _ad_per_tick = _read_auto_decompose_settings()
-                    if _ad_enabled:
-                        await asyncio.to_thread(_auto_decompose_tick, _ad_per_tick)
+                    # Run the lightweight per-board scan even when the global
+                    # master is off: board resolution keeps the master fail-closed
+                    # and allows individual boards to opt out while it is on.
+                    await asyncio.to_thread(_auto_decompose_tick, _ad_per_tick)
                     results = await asyncio.to_thread(_tick_once)
                     any_spawned = False
                     for slug, res in (results or []):

@@ -178,20 +178,15 @@ def _load_config() -> dict:
 
 
 def _resolve_orchestrator_profile(cfg: dict) -> str:
-    """Resolve which profile owns the root/orchestration task after fan-out.
-
-    Falls back to the active default profile when ``kanban.orchestrator_profile``
-    is unset, so a task is never stranded for lack of an orchestrator.
-    """
-    kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
-    explicit = (kanban_cfg.get("orchestrator_profile") or "").strip()
+    """Resolve the root owner using the current board override first."""
+    effective = kb.resolve_board_orchestration_settings(config=cfg)
+    explicit = (effective.get("orchestrator_profile") or "").strip()
     if explicit:
         try:
             if profiles_mod.profile_exists(explicit):
                 return explicit
         except Exception:
             pass
-    # Fall back to the active default profile.
     try:
         return profiles_mod.get_active_profile_name() or "default"
     except Exception:
@@ -199,9 +194,9 @@ def _resolve_orchestrator_profile(cfg: dict) -> str:
 
 
 def _resolve_default_assignee(cfg: dict) -> str:
-    """Resolve which profile catches child tasks the orchestrator can't route."""
-    kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
-    explicit = (kanban_cfg.get("default_assignee") or "").strip()
+    """Resolve the current board's fallback assignee for unroutable work."""
+    effective = kb.resolve_board_orchestration_settings(config=cfg)
+    explicit = (effective.get("default_assignee") or "").strip()
     if explicit:
         try:
             if profiles_mod.profile_exists(explicit):
