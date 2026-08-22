@@ -161,3 +161,26 @@ def test_protocol_violation_loop_is_broken(kanban_home: Path) -> None:
 # (landed via #28754 / #28781).  The original PR shipped a duplicate test
 # here; dropped during salvage to avoid two assertions of the same contract.
 # ---------------------------------------------------------------------------
+
+
+def test_initial_blocked_task_is_sticky_across_recompute_ready(kanban_home: Path) -> None:
+    """A task intentionally created blocked must require explicit unblock."""
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn,
+            title="factory handoff gated child",
+            initial_status="blocked",
+        )
+        assert kb.get_task(conn, tid).status == "blocked"
+
+        promoted = kb.recompute_ready(conn)
+
+        assert promoted == 0
+        assert kb.get_task(conn, tid).status == "blocked"
+        event = conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ? "
+            "AND kind IN ('blocked', 'unblocked') ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        assert event is not None
+        assert event["kind"] == "blocked"
