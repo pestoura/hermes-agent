@@ -2776,21 +2776,25 @@ class OrchestrationSettingsBody(BaseModel):
 
 
 @router.get("/orchestration")
-def get_orchestration_settings():
-    """Return the current kanban orchestration knobs from config.yaml
-    plus the resolved effective values (filling in fallbacks)."""
+def get_orchestration_settings(board: Optional[str] = Query(default=None)):
+    """Return effective orchestration settings for the selected board.
+
+    Board-local overrides live in ``board.json``. Missing fields inherit the
+    global ``kanban`` config so existing boards keep their prior behaviour.
+    """
+    if board and not kanban_db.board_exists(board):
+        raise HTTPException(status_code=404, detail=f"board '{board}' not found")
     try:
         from hermes_cli.config import load_config
         cfg = load_config() or {}
     except Exception:
         cfg = {}
-    kanban_cfg = (cfg.get("kanban") or {}) if isinstance(cfg, dict) else {}
-    explicit_orch = (kanban_cfg.get("orchestrator_profile") or "").strip()
-    explicit_default = (kanban_cfg.get("default_assignee") or "").strip()
-    auto_decompose = bool(kanban_cfg.get("auto_decompose", True))
-    auto_promote_children = bool(kanban_cfg.get("auto_promote_children", True))
+    effective = kanban_db.resolve_board_orchestration_settings(board, config=cfg)
+    explicit_orch = (effective.get("orchestrator_profile") or "").strip()
+    explicit_default = (effective.get("default_assignee") or "").strip()
+    auto_decompose = bool(effective.get("auto_decompose", False))
+    auto_promote_children = bool(effective.get("auto_promote_children", True))
 
-    # Resolve fallbacks the same way the decomposer does.
     resolved_orch = explicit_orch
     resolved_default = explicit_default
     try:
@@ -2808,6 +2812,7 @@ def get_orchestration_settings():
             resolved_default = active_default
 
     return {
+        "board": board or kanban_db.get_current_board(),
         "orchestrator_profile": explicit_orch,
         "default_assignee": explicit_default,
         "auto_decompose": auto_decompose,
@@ -2815,78 +2820,70 @@ def get_orchestration_settings():
         "resolved_orchestrator_profile": resolved_orch,
         "resolved_default_assignee": resolved_default,
         "active_profile": active_default,
+        "scope": "board",
     }
 
 
 @router.put("/orchestration")
-def set_orchestration_settings(payload: OrchestrationSettingsBody):
-    """Update the kanban orchestration knobs in ~/.hermes/config.yaml.
+def set_orchestration_settings(
+    payload: OrchestrationSettingsBody,
+    board: Optional[str] = Query(default=None),
+):
+    """Update board-local orchestration settings.
 
-    Each field is optional — only fields explicitly passed are
-    written. ``orchestrator_profile`` / ``default_assignee`` accept
-    empty strings to clear the override and fall back to the default
-    profile.
+    When no ``board`` is supplied the current board is used. Global kanban
+    settings remain untouched; this prevents one project's orchestrator or
+    auto-decompose mode from changing unrelated boards.
     """
-    try:
-        from hermes_cli.config import load_config, save_config
-        cfg = load_config() or {}
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"failed to load config: {exc}")
+    target = board or kanban_db.get_current_board()
+    if not kanban_db.board_exists(target):
+        raise HTTPException(status_code=404, detail=f"board '{target}' not found")
 
-    kanban_section = cfg.setdefault("kanban", {})
-    if not isinstance(kanban_section, dict):
-        kanban_section = {}
-        cfg["kanban"] = kanban_section
-
-    # Validate any non-empty profile names exist before saving.
     try:
         from hermes_cli import profiles as profiles_mod
     except Exception:
         profiles_mod = None  # type: ignore
+
+    current = kanban_db.read_board_metadata(target).get("orchestration")
+    patch = dict(current) if isinstance(current, dict) else {}
 
     if payload.orchestrator_profile is not None:
         name = (payload.orchestrator_profile or "").strip()
         if name and profiles_mod is not None:
             try:
                 if not profiles_mod.profile_exists(name):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"profile '{name}' does not exist",
-                    )
+                    raise HTTPException(status_code=400, detail=f"profile '{name}' does not exist")
             except HTTPException:
                 raise
             except Exception:
-                pass  # fail open if the lookup itself errors
-        kanban_section["orchestrator_profile"] = name
+                pass
+        if name:
+            patch["orchestrator_profile"] = name
+        else:
+            patch.pop("orchestrator_profile", None)
 
     if payload.default_assignee is not None:
         name = (payload.default_assignee or "").strip()
         if name and profiles_mod is not None:
             try:
                 if not profiles_mod.profile_exists(name):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"profile '{name}' does not exist",
-                    )
+                    raise HTTPException(status_code=400, detail=f"profile '{name}' does not exist")
             except HTTPException:
                 raise
             except Exception:
                 pass
-        kanban_section["default_assignee"] = name
+        if name:
+            patch["default_assignee"] = name
+        else:
+            patch.pop("default_assignee", None)
 
     if payload.auto_decompose is not None:
-        kanban_section["auto_decompose"] = bool(payload.auto_decompose)
-
+        patch["auto_decompose"] = bool(payload.auto_decompose)
     if payload.auto_promote_children is not None:
-        kanban_section["auto_promote_children"] = bool(payload.auto_promote_children)
+        patch["auto_promote_children"] = bool(payload.auto_promote_children)
 
-    try:
-        save_config(cfg)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"failed to save config: {exc}")
-
-    # Echo back the resolved state (callers usually re-render from it).
-    return get_orchestration_settings()
+    kanban_db.write_board_metadata(target, orchestration=patch)
+    return get_orchestration_settings(target)
 
 
 @router.websocket("/events")

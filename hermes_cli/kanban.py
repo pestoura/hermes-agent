@@ -2628,7 +2628,12 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         from hermes_cli.config import load_config
         _cfg = load_config()
         _kanban_cfg = _cfg.get("kanban", {}) if isinstance(_cfg, dict) else {}
-        default_assignee = (_kanban_cfg.get("default_assignee") or "").strip() or None
+        effective_orchestration = kb.resolve_board_orchestration_settings(
+            kb.get_current_board(), config=_cfg
+        )
+        default_assignee = (
+            effective_orchestration.get("default_assignee") or ""
+        ).strip() or None
 
         def _coerce_positive_int(value):
             if value is None:

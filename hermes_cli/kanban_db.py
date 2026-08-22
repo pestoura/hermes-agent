@@ -868,6 +868,68 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
     return meta
 
 
+_BOARD_ORCHESTRATION_KEYS = (
+    "orchestrator_profile",
+    "default_assignee",
+    "auto_decompose",
+    "auto_promote_children",
+)
+
+
+def resolve_board_orchestration_settings(
+    board: Optional[str] = None,
+    *,
+    config: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Resolve orchestration settings for one board with global fallback.
+
+    Board metadata may narrow/override the global kanban orchestration
+    settings without changing unrelated boards. ``auto_decompose`` keeps the
+    global flag as a master safety switch: a board may disable fan-out while
+    the global flag is on, but cannot re-enable it while the global flag is
+    off.
+    """
+    if config is None:
+        try:
+            from hermes_cli.config import load_config
+            loaded = load_config() or {}
+        except Exception:
+            loaded = {}
+    else:
+        loaded = config
+    kcfg = loaded.get("kanban", {}) if isinstance(loaded, Mapping) else {}
+    if not isinstance(kcfg, Mapping):
+        kcfg = {}
+    board_slug = board if board is not None else get_current_board()
+    meta = read_board_metadata(board_slug)
+    override = meta.get("orchestration")
+    if not isinstance(override, Mapping):
+        override = {}
+
+    def _text(key: str) -> str:
+        local = str(override.get(key) or "").strip() if key in override else ""
+        if local:
+            return local
+        return str(kcfg.get(key) or "").strip()
+
+    global_auto = bool(kcfg.get("auto_decompose", True))
+    local_auto = bool(override.get("auto_decompose", True))
+    auto_decompose = global_auto and local_auto
+    auto_promote = bool(
+        override.get(
+            "auto_promote_children",
+            kcfg.get("auto_promote_children", True),
+        )
+    )
+    return {
+        "orchestrator_profile": _text("orchestrator_profile"),
+        "default_assignee": _text("default_assignee"),
+        "auto_decompose": auto_decompose,
+        "auto_promote_children": auto_promote,
+        "board_overrides": dict(override),
+    }
+
+
 def write_board_metadata(
     board: Optional[str],
     *,
@@ -878,6 +940,7 @@ def write_board_metadata(
     archived: Optional[bool] = None,
     default_workdir: Optional[str] = None,
     project_id: Optional[str] = None,
+    orchestration: Optional[Mapping[str, Any]] = None,
 ) -> dict:
     """Create / update ``board.json`` for ``board``.
 
@@ -908,6 +971,22 @@ def write_board_metadata(
         meta["default_workdir"] = str(default_workdir) if default_workdir else None
     if project_id is not None:
         meta["project_id"] = str(project_id) if project_id else None
+    if orchestration is not None:
+        clean: dict[str, Any] = {}
+        for key in _BOARD_ORCHESTRATION_KEYS:
+            if key not in orchestration:
+                continue
+            value = orchestration[key]
+            if key in {"orchestrator_profile", "default_assignee"}:
+                text = str(value or "").strip()
+                if text:
+                    clean[key] = text
+            elif value is not None:
+                clean[key] = bool(value)
+        if clean:
+            meta["orchestration"] = clean
+        else:
+            meta.pop("orchestration", None)
     if not meta.get("created_at"):
         meta["created_at"] = int(time.time())
     path = board_metadata_path(slug)

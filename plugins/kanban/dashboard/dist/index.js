@@ -1280,7 +1280,7 @@
             return updateBoard(board, payload).then(function () { setShowBoardSettings(false); });
           },
         }) : null,
-        h(OrchestrationPanel, null),
+        h(OrchestrationPanel, { boardSlug: board }),
         h(AttentionStrip, {
           boardData,
           onOpen: setSelectedTaskId,
@@ -1791,7 +1791,8 @@
   // auto-generate). Backed by /orchestration + /profiles endpoints.
   // ---------------------------------------------------------------------
 
-  function OrchestrationPanel() {
+  function OrchestrationPanel(props) {
+    const boardSlug = props && props.boardSlug ? props.boardSlug : null;
     const [expanded, setExpanded] = useState(false);
     const [settings, setSettings] = useState(null);
     const [profiles, setProfiles] = useState([]);
@@ -1800,7 +1801,7 @@
 
     const loadAll = useCallback(function () {
       Promise.all([
-        SDK.fetchJSON(`${API}/orchestration`),
+        SDK.fetchJSON(withBoard(`${API}/orchestration`, boardSlug)),
         SDK.fetchJSON(`${API}/profiles`),
       ]).then(function (results) {
         setSettings(results[0] || null);
@@ -1809,17 +1810,17 @@
       }).catch(function (err) {
         setMsg({ ok: false, text: "Failed to load: " + (err.message || String(err)) });
       });
-    }, []);
+    }, [boardSlug]);
 
     useEffect(function () {
-      // Load on mount so the collapsed pill shows the real mode without
-      // requiring the user to expand the panel first.
-      if (settings === null) loadAll();
-    }, [settings, loadAll]);
+      // Reload whenever the selected board changes so the pill and pickers
+      // always reflect that board's orchestration scope.
+      loadAll();
+    }, [loadAll]);
 
     const saveSettings = function (patch) {
       setMsg(null);
-      return SDK.fetchJSON(`${API}/orchestration`, {
+      return SDK.fetchJSON(withBoard(`${API}/orchestration`, boardSlug), {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
